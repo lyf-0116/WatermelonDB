@@ -5,6 +5,7 @@ import { type Unsubscribe } from '../../utils/subscriptions'
 
 import type Query from '../../Query'
 import type Model from '../../Model'
+import type { CollectionChangeSet } from '../../Collection'
 
 import type { Matcher } from '../encodeMatcher'
 
@@ -18,6 +19,39 @@ export default function subscribeToSimpleQuery<Record: Model>(
   let matcher: ?Matcher<Record> = null
   let unsubscribed = false
   let unsubscribe = null
+  let initialEmitted = false
+  let matchingRecords: Record[] = []
+  // Change sets that arrive while the initial query is still in flight (async adapters can run the
+  // initial SELECT concurrently with a write). They are replayed against the initial snapshot after
+  // the first emission, so a record inserted in that window is added to the list immediately and
+  // no refresh requires remounting the screen.
+  const pendingChangeSets: CollectionChangeSet<Record>[] = []
+
+  const emitCopy = (): void => {
+    if (!unsubscribed) {
+      subscriber(matchingRecords.slice(0))
+    }
+  }
+
+  const handleCollectionChanged = (changeSet: CollectionChangeSet<Record>): void => {
+    if (!initialEmitted) {
+      pendingChangeSets.push(changeSet)
+      return
+    }
+    if (!matcher) {
+      matcher = require('../encodeMatcher').default(query.description)
+    }
+    // $FlowFixMe
+    const shouldEmit = require('./processChangeSet').default(changeSet, matcher, matchingRecords)
+    if (shouldEmit || alwaysEmit) {
+      emitCopy()
+    }
+  }
+
+  // Subscribe before issuing the initial fetch so no collection change notification can be lost in
+  // the gap between the initial query and the subscription being registered.
+  const debugInfo = { name: 'subscribeToSimpleQuery', query, subscriber }
+  unsubscribe = query.collection.experimentalSubscribe(handleCollectionChanged, debugInfo)
 
   // eslint-disable-next-line prefer-arrow-callback
   query.collection._fetchQuery(query, function observeQueryInitialEmission(result): void {
@@ -27,14 +61,14 @@ export default function subscribeToSimpleQuery<Record: Model>(
 
     if (result.error) {
       logError(result.error.toString())
+      unsubscribe && unsubscribe()
+      unsubscribe = null
       return
     }
 
-    const initialRecords = result.value
+    matchingRecords = result.value
 
     // Send initial matching records
-    const matchingRecords: Record[] = initialRecords
-    const emitCopy = () => !unsubscribed && subscriber(matchingRecords.slice(0))
     emitCopy()
 
     // Check if emitCopy haven't completed source observable to avoid memory leaks
@@ -42,21 +76,25 @@ export default function subscribeToSimpleQuery<Record: Model>(
       return
     }
 
-    // Observe changes to the collection
-    const debugInfo = { name: 'subscribeToSimpleQuery', query, subscriber }
-    // eslint-disable-next-line prefer-arrow-callback
-    unsubscribe = query.collection.experimentalSubscribe(function observeQueryCollectionChanged(
-      changeSet,
-    ): void {
+    initialEmitted = true
+
+    // Reconcile changes that happened while the initial fetch was in flight.
+    if (pendingChangeSets.length) {
       if (!matcher) {
         matcher = require('../encodeMatcher').default(query.description)
       }
-      // $FlowFixMe
-      const shouldEmit = require('./processChangeSet').default(changeSet, matcher, matchingRecords)
-      if (shouldEmit || alwaysEmit) {
+      let shouldEmit = alwaysEmit
+      pendingChangeSets.forEach((changeSet) => {
+        // $FlowFixMe
+        if (require('./processChangeSet').default(changeSet, matcher, matchingRecords)) {
+          shouldEmit = true
+        }
+      })
+      pendingChangeSets.length = 0
+      if (shouldEmit) {
         emitCopy()
       }
-    }, debugInfo)
+    }
   })
 
   return () => {

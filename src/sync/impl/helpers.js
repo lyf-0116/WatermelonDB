@@ -6,7 +6,14 @@ import { invariant } from '../../utils/common'
 
 import type { Model, Collection, Database } from '../..'
 import { type RawRecord, type DirtyRaw, sanitizedRaw } from '../../RawRecord'
-import type { SyncLog, SyncDatabaseChangeSet, SyncConflictResolver } from '../index'
+import type {
+  SyncLog,
+  SyncDatabaseChangeSet,
+  SyncConflictResolver,
+  SyncConflictInfo,
+  SyncConflictPolicy,
+} from '../index'
+import SyncConflictError from '../conflictError'
 
 // Returns raw record with naive solution to a conflict based on local `_changed` field
 // This is a per-column resolution algorithm. All columns that were changed locally win
@@ -80,15 +87,16 @@ export function prepareUpdateFromRaw<T: Model>(
   collection: Collection<T>,
   log: ?SyncLog,
   conflictResolver?: SyncConflictResolver,
+  onConflict?: (conflict: SyncConflictInfo) => void,
+  conflictPolicy?: SyncConflictPolicy,
 ): ?T {
   if (!requiresUpdate(collection, localRaw, remoteDirtyRaw)) {
     return null
   }
 
-  const local = recordFromRaw(localRaw, collection)
-
   // Note COPY for log - only if needed
-  const logConflict = log && !!localRaw._changed
+  const hasLocalChanges = !!localRaw._changed
+  const logConflict = log && hasLocalChanges
   const logLocal = logConflict
     ? {
         // $FlowFixMe
@@ -103,12 +111,24 @@ export function prepareUpdateFromRaw<T: Model>(
     newRaw = conflictResolver(collection.table, localRaw, remoteDirtyRaw, newRaw)
   }
 
-  // $FlowFixMe
-  return local.prepareUpdate(() => {
-    replaceRaw(local, newRaw)
+  // A record with local field changes that also arrives from the server is a concurrent edit
+  // conflict. Surface it through the sync log and the optional onConflict callback; with
+  // conflictPolicy 'error' the sync aborts before touching the cached record or the database,
+  // so the caller can react instead of silently overwriting the other device's change.
+  if (hasLocalChanges) {
+    const conflictInfo: SyncConflictInfo = {
+      table: collection.table,
+      // $FlowFixMe - RawRecord carries the internal _status/_changed fields
+      local: { ...localRaw },
+      remote: { ...remoteDirtyRaw },
+      resolved: { ...newRaw },
+      changedColumns: localRaw._changed
+        .split(',')
+        .map((column) => column.trim())
+        .filter(Boolean),
+    }
 
-    // log resolved conflict - if any
-    if (logConflict && log) {
+    if (log && logConflict) {
       log.resolvedConflicts = log.resolvedConflicts || []
       log.resolvedConflicts.push({
         local: logLocal,
@@ -117,6 +137,21 @@ export function prepareUpdateFromRaw<T: Model>(
         resolved: { ...newRaw },
       })
     }
+
+    if (onConflict) {
+      onConflict(conflictInfo)
+    }
+
+    if (conflictPolicy === 'error') {
+      throw new SyncConflictError([conflictInfo])
+    }
+  }
+
+  const local = recordFromRaw(localRaw, collection)
+
+  // $FlowFixMe
+  return local.prepareUpdate(() => {
+    replaceRaw(local, newRaw)
   })
 }
 

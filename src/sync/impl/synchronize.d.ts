@@ -9,6 +9,9 @@ export default function synchronize({
   migrationsEnabledAtVersion,
   log,
   conflictResolver,
+  onConflict,
+  conflictPolicy,
+  pushBatchSize,
   _unsafeBatchPerCollection,
   unsafeTurbo,
 }: SyncArgs): Promise<void>

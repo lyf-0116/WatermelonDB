@@ -5,14 +5,14 @@ import { invariant } from '../../utils/common'
 import {
   applyRemoteChanges,
   fetchLocalChanges,
-  markLocalChangesAsSynced,
   getLastPulledAt,
   setLastPulledAt,
   setLastPulledSchemaVersion,
   getMigrationInfo,
 } from './index'
+import pushLocalChanges from './pushLocalChanges'
 import { ensureSameDatabase, isChangeSetEmpty, changeSetCount } from './helpers'
-import type { SyncArgs, Timestamp, SyncPullStrategy } from '../index'
+import type { SyncArgs, Timestamp, SyncPullStrategy, SyncRejectedIds } from '../index'
 
 export default async function synchronize({
   database,
@@ -24,9 +24,13 @@ export default async function synchronize({
   migrationsEnabledAtVersion,
   log,
   conflictResolver,
+  onConflict,
+  conflictPolicy,
+  pushBatchSize,
   _unsafeBatchPerCollection,
   unsafeTurbo,
 }: SyncArgs): Promise<void> {
+  let rejectedIds: ?SyncRejectedIds = null
   const resetCount = database._resetCount
   log && (log.startedAt = new Date())
   log && (log.phase = 'starting')
@@ -106,6 +110,8 @@ export default async function synchronize({
         sendCreatedAsUpdated,
         log,
         conflictResolver,
+        onConflict,
+        conflictPolicy,
         _unsafeBatchPerCollection,
       })
       onDidPullChanges && onDidPullChanges(resultRest)
@@ -130,13 +136,17 @@ export default async function synchronize({
     ensureSameDatabase(database, resetCount)
     if (!isChangeSetEmpty(localChanges.changes)) {
       log && (log.phase = 'ready to push')
-      const pushResult =
-        (await pushChanges({ changes: localChanges.changes, lastPulledAt: newLastPulledAt })) || {}
+      const pushOutcome = await pushLocalChanges({
+        database,
+        localChanges,
+        pushChanges,
+        lastPulledAt: newLastPulledAt,
+        pushBatchSize,
+        resetCount,
+      })
       log && (log.phase = 'pushed')
-      log && (log.rejectedIds = pushResult.experimentalRejectedIds)
-
-      ensureSameDatabase(database, resetCount)
-      await markLocalChangesAsSynced(database, localChanges, pushResult.experimentalRejectedIds)
+      rejectedIds = pushOutcome.rejectedIds
+      log && (log.rejectedIds = rejectedIds || undefined)
       log && (log.phase = 'marked local changes as synced')
     }
   } else {

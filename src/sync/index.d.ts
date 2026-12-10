@@ -34,6 +34,14 @@ export type SyncPushArgs = $Exact<{ changes: SyncDatabaseChangeSet; lastPulledAt
 export type SyncPushResult = $Exact<{ experimentalRejectedIds?: SyncRejectedIds }>
 
 type SyncConflict = $Exact<{ local: DirtyRaw; remote: DirtyRaw; resolved: DirtyRaw }>
+export type SyncConflictInfo = $Exact<{
+  table: TableName<any>
+  local: DirtyRaw
+  remote: DirtyRaw
+  resolved: DirtyRaw
+  changedColumns: string[]
+}>
+export type SyncConflictPolicy = 'merge' | 'notify' | 'error'
 export type SyncLog = {
   startedAt?: Date
   lastPulledAt?: number
@@ -56,6 +64,10 @@ export type SyncConflictResolver = (
   resolved: DirtyRaw,
 ) => DirtyRaw
 
+export class SyncConflictError extends Error {
+  conflicts: SyncConflictInfo[]
+}
+
 export type SyncArgs = $Exact<{
   database: Database
   pullChanges: (_: SyncPullArgs) => Promise<SyncPullResult>
@@ -70,6 +82,9 @@ export type SyncArgs = $Exact<{
   // If you don't want to change default behavior for a given record, return `resolved` as is
   // Note that it's safe to mutate `resolved` object, so you can skip copying it for performance.
   conflictResolver?: SyncConflictResolver
+  onConflict?: (conflict: SyncConflictInfo) => void
+  conflictPolicy?: SyncConflictPolicy
+  pushBatchSize?: number
   // commits changes in multiple batches, and not one - temporary workaround for memory issue
   _unsafeBatchPerCollection?: boolean
   // Advanced optimization - pullChanges must return syncJson or syncJsonId to be processed by native code.

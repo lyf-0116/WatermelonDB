@@ -60,6 +60,15 @@ export type SyncPushArgs = $Exact<{ changes: SyncDatabaseChangeSet, lastPulledAt
 export type SyncPushResult = $Exact<{ experimentalRejectedIds?: SyncRejectedIds }>
 
 type SyncConflict = $Exact<{ local: DirtyRaw, remote: DirtyRaw, resolved: DirtyRaw }>
+export type SyncConflictInfo = $Exact<{
+  table: TableName<any>,
+  local: DirtyRaw,
+  remote: DirtyRaw,
+  resolved: DirtyRaw,
+  // Columns that were changed locally on the record when the remote version arrived.
+  changedColumns: string[],
+}>
+export type SyncConflictPolicy = 'merge' | 'notify' | 'error'
 export type SyncLog = {
   startedAt?: Date,
   lastPulledAt?: ?number,
@@ -97,6 +106,20 @@ export type SyncArgs = $Exact<{
   // If you don't want to change default behavior for a given record, return `resolved` as is
   // Note that it's safe to mutate `resolved` object, so you can skip copying it for performance.
   conflictResolver?: SyncConflictResolver,
+  // Called for every record that has local field changes while a newer remote version is applied
+  // during pull. This makes concurrent edits observable to the caller instead of only being
+  // recorded in the optional `log.resolvedConflicts` array.
+  onConflict?: (conflict: SyncConflictInfo) => void,
+  // 'merge' (default): keep Watermelon's per-column merge and continue the sync.
+  // 'notify': same merge behavior, and conflicts are reported through onConflict/log.resolvedConflicts.
+  // 'error': abort the sync at the first conflict with a SyncConflictError; local changes stay
+  // intact and lastPulledAt is not advanced.
+  conflictPolicy?: SyncConflictPolicy,
+  // Maximum number of local change entries per pushChanges call. When set, the push is split into
+  // sequential chunks and each acknowledged chunk is marked as synced immediately, so an
+  // interrupted sync resumes with only the unacknowledged chunks (no re-upload of sent changes).
+  // Omit for the historical single-call push behavior.
+  pushBatchSize?: number,
   // commits changes in multiple batches, and not one - temporary workaround for memory issue
   _unsafeBatchPerCollection?: boolean,
   // Advanced optimization - pullChanges must return syncJson or syncJsonId to be processed by native code.
@@ -129,6 +152,9 @@ export async function synchronize(args: SyncArgs): Promise<void> {
     throw error
   }
 }
+
+export { default as SyncConflictError } from './conflictError'
+export type { PushChunkProgress } from './impl/pushLocalChanges'
 
 /**
  * Returns `true` if database has any unsynced changes.
